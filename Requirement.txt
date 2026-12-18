@@ -1,0 +1,5 @@
+Pillow
+numpy
+cryptography
+argon2-cffi
+pytest
