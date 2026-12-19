@@ -71,7 +71,7 @@ def main():
     try:
         if a.cmd == "capacity":
             print(f"Capacity: {stego.capacity_bytes(a.image)} bytes "
-                  "(about 29 bytes are used by the encryption header)")
+                  "(45 bytes are used by the encryption header)")
         elif a.cmd == "hide":
             pw = ask_password(a.password, confirm=not a.password)
             secure.hide_secret(a.cover, a.message, pw, a.output)

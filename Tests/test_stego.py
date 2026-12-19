@@ -47,8 +47,25 @@ def test_no_message(cover):
         stego.extract(cover)
 
 
-def test_jpeg_rejected(tmp_path):
+def test_jpeg_cover_is_accepted_and_output_is_png(tmp_path):
+    rng = np.random.default_rng(3)
+    arr = rng.integers(0, 256, (80, 80, 3), dtype=np.uint8)
+    jpg = tmp_path / "cover.jpg"
+    Image.fromarray(arr, "RGB").save(jpg, "JPEG", quality=90)
+    out = tmp_path / "stego.png"
+    stego.hide_text(jpg, "hello from a jpeg", out)
+    assert Image.open(out).format == "PNG"
+    assert stego.reveal_text(out) == "hello from a jpeg"
+    assert stego.capacity_bytes(jpg) > 0
+
+
+def test_jpeg_cannot_be_used_for_extraction(tmp_path):
     p = tmp_path / "a.jpg"
     Image.new("RGB", (50, 50), "white").save(p, "JPEG")
     with pytest.raises(stego.BongkobError):
-        stego.capacity_bytes(p)
+        stego.extract(p)
+
+
+def test_output_must_be_png(cover, tmp_path):
+    with pytest.raises(stego.BongkobError):
+        stego.embed(cover, b"x", tmp_path / "out.jpg")

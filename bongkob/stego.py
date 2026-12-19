@@ -3,6 +3,7 @@
 Hidden layout inside the image (one bit per RGB channel value):
     magic (4 bytes: BKOB) | length (4 bytes, big-endian) | data
 """
+import os
 import struct
 
 import numpy as np
@@ -18,13 +19,22 @@ class BongkobError(Exception):
 
 
 def _load_cover(path):
+    """Open a cover image to hide data in. Any normal image format works
+    (PNG, BMP, JPEG, WEBP...). It is decoded to RGB pixels, and the result
+    is always saved as PNG, so JPEG compression never touches the hidden bits.
+    Note: the alpha channel is dropped."""
+    return Image.open(path).convert("RGB")
+
+
+def _load_stego(path):
+    """Open an image to read hidden data from. Must be PNG or BMP."""
     img = Image.open(path)
     if img.format not in LOSSLESS_FORMATS:
         raise BongkobError(
-            f"{img.format} is lossy or unsupported. Use PNG or BMP, "
-            "because JPEG compression destroys hidden bits."
+            f"{img.format} cannot carry hidden data. JPEG compression "
+            "destroys it. Open the PNG file that Bongkob saved."
         )
-    return img.convert("RGB")  # note: alpha channel is dropped
+    return img.convert("RGB")
 
 
 def capacity_bytes(path):
@@ -36,6 +46,11 @@ def capacity_bytes(path):
 
 def embed(cover_path, data: bytes, out_path):
     """Hide `data` inside the cover image and save as PNG."""
+    if os.path.splitext(str(out_path))[1].lower() != ".png":
+        raise BongkobError(
+            "Save the stego image as .png. Other formats (like JPEG) "
+            "would destroy the hidden data."
+        )
     img = _load_cover(cover_path)
     arr = np.array(img, dtype=np.uint8)
     flat = arr.reshape(-1)
@@ -55,7 +70,7 @@ def embed(cover_path, data: bytes, out_path):
 
 def extract(stego_path) -> bytes:
     """Read hidden data back from a stego image."""
-    flat = np.array(_load_cover(stego_path), dtype=np.uint8).reshape(-1)
+    flat = np.array(_load_stego(stego_path), dtype=np.uint8).reshape(-1)
 
     if flat.size < HEADER_SIZE * 8:
         raise BongkobError("Image is too small to contain a message.")
