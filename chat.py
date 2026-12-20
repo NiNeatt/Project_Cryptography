@@ -1,8 +1,10 @@
 # chat.py
-# Install:  pip install customtkinter
+# Install:  pip install customtkinter sounddevice
 
+import io
 import os
 import json
+import wave
 import time
 import base64
 import socket
@@ -11,6 +13,19 @@ import queue
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
+
+# Voice messages need sounddevice (pip install sounddevice).
+# If it is missing, the rest of the app still works.
+try:
+    import sounddevice
+except Exception:
+    sounddevice = None
+
+# winsound plays .wav files on Windows
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 from securechat_crypto import (
     make_keypair,
@@ -23,6 +38,8 @@ from securechat_crypto import (
 PORT = 5000
 RECEIVED_FOLDER = "received"
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
+VOICE_RATE = 16000        # samples per second
+MAX_VOICE_SECONDS = 150   # 150 seconds is about 4.8 MB, so it fits in the 5 MB limit
 
 # Colors
 SIDEBAR_COLOR = "#ffffff"
@@ -31,6 +48,7 @@ CHAT_BACKGROUND = "#cfe0bf"
 MY_BUBBLE = "#e6f7c9"
 THEIR_BUBBLE = "#ffffff"
 BAR_COLOR = "#ffffff"
+ME_COLOR = "#1d2b53"   # dark navy, not used by any other avatar
 AVATAR_COLORS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb", "#faa774"]
 
 
@@ -41,17 +59,36 @@ def color_for(name):
     return AVATAR_COLORS[total % len(AVATAR_COLORS)]
 
 
-def make_avatar(parent, name, size):
-    # A colored circle with the first letter of the name
-    # A frame with the same width and height and round corners is a perfect circle
-    circle = ctk.CTkFrame(parent, width=size, height=size, corner_radius=size // 2,
-                          fg_color=color_for(name))
+def wav_length_text(path):
+    # Length of a .wav file as m:ss
+    try:
+        with wave.open(path, "rb") as w:
+            seconds = int(w.getnframes() / w.getframerate())
+    except (wave.Error, OSError, EOFError):
+        return "?"
+    return str(seconds // 60) + ":" + str(seconds % 60).zfill(2)
+
+
+def file_description(filename, path):
+    # Text shown in the bubble for a file
+    if filename.startswith("voice_") and filename.lower().endswith(".wav"):
+        return "Voice message (" + wav_length_text(path) + ")"
+    return "File: " + filename
+
+
+def make_avatar(parent, name, size, is_me=False):
+    if is_me:
+        circle = ctk.CTkFrame(parent, width=size, height=size, corner_radius=size // 2,
+                              fg_color=ME_COLOR, border_width=3, border_color=SELECTED_COLOR)
+    else:
+        circle = ctk.CTkFrame(parent, width=size, height=size, corner_radius=size // 2,
+                              fg_color=color_for(name))
     circle.pack_propagate(False)
     letter = ctk.CTkLabel(circle, text=name[0].upper(), text_color="white", width=0,
                           fg_color="transparent",
                           font=ctk.CTkFont(size=int(size * 0.42), weight="bold"))
     letter.place(relx=0.5, rely=0.5, anchor="center")
-    circle.letter_label = letter  
+    circle.letter_label = letter
     return circle
 
 
@@ -73,6 +110,23 @@ class ModernChatApp:
         self.current_peer = None
         self.photo_refs = []    # keep pictures alive so they stay visible
 
+        # A file or voice message that is ready, but not sent yet
+        self.pending = None
+        self.pending_bar = None
+
+        # Voice playing
+        self.playing_path = None
+        self.playing_button = None
+        self.play_timer = None
+
+        # Voice recording
+        self.recording = False
+        self.voice_stream = None
+        self.voice_chunks = []
+        self.voice_peer = None
+        self.voice_start = 0
+        self.voice_timer = None
+
         # Network
         self.sock = None
         self.incoming = queue.Queue()  # the network thread puts messages here
@@ -84,7 +138,7 @@ class ModernChatApp:
 
         self.window.protocol("WM_DELETE_WINDOW", self.on_close)
 
-    # ---------------- Login screen ----------------
+    #  Login screen 
 
     def build_login_screen(self):
         self.login_frame = ctk.CTkFrame(self.window, fg_color="transparent")
@@ -146,7 +200,7 @@ class ModernChatApp:
         self.build_main_screen()
         self.check_incoming()
 
-    # ---------------- Main screen ----------------
+    #  Main screen 
 
     def build_main_screen(self):
         self.main_frame = ctk.CTkFrame(self.window, fg_color="transparent", corner_radius=0)
@@ -154,21 +208,22 @@ class ModernChatApp:
         self.main_frame.grid_columnconfigure(1, weight=1)
         self.main_frame.grid_rowconfigure(0, weight=1)
 
-        # ----- Left side: list of chats -----
+        #  Left side: list of chats 
         sidebar = ctk.CTkFrame(self.main_frame, width=300, corner_radius=0, fg_color=SIDEBAR_COLOR)
         sidebar.grid(row=0, column=0, sticky="ns")
         sidebar.grid_propagate(False)
         sidebar.pack_propagate(False)
 
+        # User profile 
         top = ctk.CTkFrame(sidebar, fg_color="transparent")
-        top.pack(fill="x", padx=14, pady=(14, 8))
-        make_avatar(top, self.my_name, 40).pack(side="left")
+        top.pack(fill="x", padx=14, pady=(14, 10))
+        make_avatar(top, self.my_name, 44, is_me=True).pack(side="left")
         names = ctk.CTkFrame(top, fg_color="transparent")
         names.pack(side="left", padx=10)
-        ctk.CTkLabel(names, text="SecureChat", font=ctk.CTkFont(size=16, weight="bold"),
+        ctk.CTkLabel(names, text=self.my_name, font=ctk.CTkFont(size=16, weight="bold"),
                      text_color="#1c1c1c", anchor="w").pack(anchor="w")
-        ctk.CTkLabel(names, text="You: " + self.my_name, text_color="#707579",
-                     font=ctk.CTkFont(size=12), anchor="w").pack(anchor="w")
+        
+        ctk.CTkFrame(sidebar, height=1, corner_radius=0, fg_color="#e6e9ec").pack(fill="x")
 
         self.contact_list = ctk.CTkScrollableFrame(sidebar, fg_color=SIDEBAR_COLOR, corner_radius=0)
         self.contact_list.pack(fill="both", expand=True)
@@ -190,12 +245,22 @@ class ModernChatApp:
         self.message_area = ctk.CTkScrollableFrame(right, fg_color=CHAT_BACKGROUND, corner_radius=0)
         self.message_area.grid(row=1, column=0, sticky="nsew")
 
+        # Shows the file or voice message that is waiting for the Send button
+        self.pending_bar = ctk.CTkFrame(right, height=44, corner_radius=0, fg_color="#eef3e8")
+        self.pending_bar.grid(row=2, column=0, sticky="ew")
+        self.pending_bar.pack_propagate(False)
+        self.pending_bar.grid_remove()
+
         # Bottom bar
         bar = ctk.CTkFrame(right, height=62, corner_radius=0, fg_color=BAR_COLOR)
-        bar.grid(row=2, column=0, sticky="ew")
-        ctk.CTkButton(bar, text="Image", width=70, height=38, fg_color="transparent",
+        bar.grid(row=3, column=0, sticky="ew")
+        ctk.CTkButton(bar, text="File", width=60, height=38, fg_color="transparent",
                       text_color=SELECTED_COLOR, hover_color="#e8f1fb",
-                      command=self.send_image).pack(side="left", padx=(10, 4), pady=12)
+                      command=self.send_file).pack(side="left", padx=(10, 0), pady=12)
+        self.voice_button = ctk.CTkButton(bar, text="Voice", width=60, height=38,
+                                          fg_color="transparent", text_color=SELECTED_COLOR,
+                                          hover_color="#e8f1fb", command=self.toggle_voice)
+        self.voice_button.pack(side="left", padx=(0, 4), pady=12)
         self.message_entry = ctk.CTkEntry(bar, height=38, border_width=0, fg_color="#f1f3f4",
                                           placeholder_text="Write a message...")
         self.message_entry.pack(side="left", fill="x", expand=True, pady=12)
@@ -205,13 +270,13 @@ class ModernChatApp:
 
         self.status_label = ctk.CTkLabel(right, text="Connected.", text_color="#4a5d3d",
                                          font=ctk.CTkFont(size=11), anchor="w")
-        self.status_label.grid(row=3, column=0, sticky="ew", padx=10)
+        self.status_label.grid(row=4, column=0, sticky="ew", padx=10)
 
         self.update_header()
         self.show_chat()
         self.refresh_contacts()
 
-    # Network 
+    # Network
 
     def send_json(self, data):
         line = json.dumps(data) + "\n"
@@ -249,7 +314,7 @@ class ModernChatApp:
             self.shared_keys[name] = make_shared_key(self.private_key, self.peers[name])
         return self.shared_keys[name]
 
-    # ---------------- Receiving ----------------
+    # Receiving 
 
     def handle_incoming(self, message):
         message_type = message.get("type")
@@ -309,15 +374,22 @@ class ModernChatApp:
             save_path = os.path.join(RECEIVED_FOLDER, sender + "_" + safe_name)
             with open(save_path, "wb") as f:
                 f.write(data)
-            self.add_message(sender, "them", "File: " + safe_name, path=save_path)
+            self.add_message(sender, "them", file_description(safe_name, save_path), path=save_path)
 
     # Sending
 
     def send_text(self):
         text = self.message_entry.get().strip()
-        if text == "":
+        has_attachment = self.pending is not None and self.pending["peer"] == self.current_peer
+        if text == "" and not has_attachment:
             return
         if not self.check_peer_ready():
+            return
+
+        # The file or voice message is sent first, then the text
+        if has_attachment:
+            self.send_pending()
+        if text == "":
             return
 
         key = self.get_key_for(self.current_peer)
@@ -335,13 +407,29 @@ class ModernChatApp:
         self.add_message(self.current_peer, "me", text)
         self.message_entry.delete(0, tk.END)
 
-    def send_image(self):
+    def send_file_bytes(self, peer, file_bytes, filename, show_path):
+        # Lock the bytes with the key of this person and send them
+        key = self.get_key_for(peer)
+        extra_info = self.my_name + "->" + peer
+        nonce, locked = encrypt_bytes(key, file_bytes, extra_info)
+
+        self.send_json({
+            "type": "image",
+            "to": peer,
+            "filename": filename,
+            "nonce": base64.b64encode(nonce).decode(),
+            "data": base64.b64encode(locked).decode(),
+        })
+        self.add_message(peer, "me", file_description(filename, show_path), path=show_path)
+
+    def send_file(self):
         if not self.check_peer_ready():
             return
 
+        # "All files" is first, so every kind of file is shown (also Obscura output)
         path = filedialog.askopenfilename(
-            title="Choose an image or file",
-            filetypes=[("Images", "*.png *.gif *.jpg *.jpeg"), ("All files", "*.*")])
+            title="Choose a file",
+            filetypes=[("All files", "*.*"), ("Images", "*.png *.gif *.jpg *.jpeg")])
         if path == "":
             return
         if os.path.getsize(path) > MAX_FILE_SIZE:
@@ -353,18 +441,187 @@ class ModernChatApp:
         with open(path, "rb") as f:
             file_bytes = f.read()
 
-        key = self.get_key_for(self.current_peer)
-        extra_info = self.my_name + "->" + self.current_peer
-        nonce, locked = encrypt_bytes(key, file_bytes, extra_info)
+        # Do not send yet. The user clicks Send.
+        self.set_pending(self.current_peer, file_bytes, os.path.basename(path), path)
 
-        self.send_json({
-            "type": "image",
-            "to": self.current_peer,
-            "filename": os.path.basename(path),
-            "nonce": base64.b64encode(nonce).decode(),
-            "data": base64.b64encode(locked).decode(),
-        })
-        self.add_message(self.current_peer, "me", "File: " + os.path.basename(path), path=path)
+    # ---------------- Voice message ----------------
+
+    def toggle_voice(self):
+        # First click starts recording, second click stops and sends
+        if self.recording:
+            self.stop_recording(send=True)
+        else:
+            self.start_recording()
+
+    def start_recording(self):
+        if not self.check_peer_ready():
+            return
+        if sounddevice is None:
+            messagebox.showinfo("SecureChat",
+                                "Voice needs the sounddevice library.\n"
+                                "Run:  python -m pip install sounddevice")
+            return
+
+        try:
+            self.voice_stream = sounddevice.RawInputStream(
+                samplerate=VOICE_RATE, channels=1, dtype="int16", callback=self.on_audio)
+            self.voice_stream.start()
+        except Exception as error:
+            self.voice_stream = None
+            messagebox.showwarning("SecureChat", "Cannot use the microphone:\n" + str(error))
+            return
+
+        self.voice_chunks = []
+        self.voice_peer = self.current_peer
+        self.voice_start = time.time()
+        self.recording = True
+        self.voice_button.configure(text="Stop", fg_color="#d33b3b", text_color="white",
+                                    hover_color="#b82f2f")
+        self.update_recording_time()
+
+    def on_audio(self, indata, frames, time_info, status):
+        # Called by the sound library many times a second. Keep the bytes.
+        self.voice_chunks.append(bytes(indata))
+
+    def update_recording_time(self):
+        if not self.recording:
+            return
+        seconds = int(time.time() - self.voice_start)
+        self.set_status("Recording... " + str(seconds // 60) + ":" + str(seconds % 60).zfill(2)
+                        + "  (click Stop to send)")
+        if seconds >= MAX_VOICE_SECONDS:
+            self.stop_recording(send=True)
+            return
+        self.voice_timer = self.window.after(500, self.update_recording_time)
+
+    def stop_recording(self, send):
+        self.recording = False
+        if self.voice_timer is not None:
+            self.window.after_cancel(self.voice_timer)
+            self.voice_timer = None
+        if self.voice_stream is not None:
+            try:
+                self.voice_stream.stop()
+                self.voice_stream.close()
+            except Exception:
+                pass
+            self.voice_stream = None
+        self.voice_button.configure(text="Voice", fg_color="transparent",
+                                    text_color=SELECTED_COLOR, hover_color="#e8f1fb")
+
+        if not send:
+            return
+        sound = b"".join(self.voice_chunks)
+        if len(sound) < VOICE_RATE * 2 // 2:   # shorter than half a second
+            self.set_status("Recording was too short.")
+            return
+        if self.voice_peer not in self.peers:
+            messagebox.showinfo("SecureChat", self.voice_peer + " is offline.")
+            return
+
+        # Put the sound in a .wav file (in memory)
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)          # 16 bit
+            w.setframerate(VOICE_RATE)
+            w.writeframes(sound)
+        wav_bytes = buffer.getvalue()
+
+        # Keep my own copy so I can play it too
+        filename = "voice_" + time.strftime("%H%M%S") + ".wav"
+        os.makedirs(RECEIVED_FOLDER, exist_ok=True)
+        my_path = os.path.join(RECEIVED_FOLDER, "me_" + filename)
+        with open(my_path, "wb") as f:
+            f.write(wav_bytes)
+
+        # Do not send yet. The user clicks Send.
+        self.set_pending(self.voice_peer, wav_bytes, filename, my_path)
+
+    # ---------------- Waiting file (not sent yet) ----------------
+
+    def set_pending(self, peer, data, filename, path):
+        self.stop_voice()
+        self.pending = {"peer": peer, "bytes": data, "filename": filename, "path": path,
+                        "label": file_description(filename, path)}
+        self.update_pending_bar()
+        self.set_status("Ready. Click Send to send it.")
+
+    def clear_pending(self):
+        self.pending = None
+        self.update_pending_bar()
+
+    def send_pending(self):
+        item = self.pending
+        self.pending = None
+        self.update_pending_bar()
+        self.send_file_bytes(item["peer"], item["bytes"], item["filename"], item["path"])
+
+    def update_pending_bar(self):
+        for child in self.pending_bar.winfo_children():
+            child.destroy()
+
+        # Only show it in the chat of the person it is for
+        if self.pending is None or self.pending["peer"] != self.current_peer:
+            self.pending_bar.grid_remove()
+            return
+        self.pending_bar.grid()
+
+        ctk.CTkButton(self.pending_bar, text="Remove", width=70, height=28,
+                      fg_color="transparent", text_color="#d33b3b", hover_color="#fbe9e9",
+                      command=self.clear_pending).pack(side="right", padx=10)
+
+        if self.pending["path"].lower().endswith(".wav"):
+            play = ctk.CTkButton(self.pending_bar, text="Play", width=60, height=28)
+            play.configure(command=lambda b=play: self.play_voice(self.pending["path"], b))
+            play.pack(side="left", padx=(10, 0))
+
+        label = self.pending["label"]
+        if len(label) > 50:
+            label = label[:50] + "..."
+        ctk.CTkLabel(self.pending_bar, text="Ready to send:  " + label, text_color="#33402b",
+                     anchor="w").pack(side="left", padx=10)
+
+    # ---------------- Play voice ----------------
+
+    def play_voice(self, path, button):
+        if winsound is None:
+            self.set_status("Playing sound works on Windows. File saved in: " + path)
+            return
+
+        # Second click on the same button stops the sound
+        if self.playing_path == path:
+            self.stop_voice()
+            return
+
+        self.stop_voice()
+        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        self.playing_path = path
+        self.playing_button = button
+        button.configure(text="Stop")
+
+        # When the sound ends by itself, the button goes back to "Play"
+        seconds = 1
+        try:
+            with wave.open(path, "rb") as w:
+                seconds = w.getnframes() / w.getframerate()
+        except (wave.Error, OSError, EOFError):
+            pass
+        self.play_timer = self.window.after(int(seconds * 1000) + 300, self.stop_voice)
+
+    def stop_voice(self):
+        if self.play_timer is not None:
+            self.window.after_cancel(self.play_timer)
+            self.play_timer = None
+        if winsound is not None and self.playing_path is not None:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        if self.playing_button is not None:
+            try:
+                self.playing_button.configure(text="Play")
+            except tk.TclError:
+                pass   # the button is gone because the chat was drawn again
+        self.playing_path = None
+        self.playing_button = None
 
     def check_peer_ready(self):
         # Make sure we are chatting with someone who is online
@@ -453,11 +710,17 @@ class ModernChatApp:
             widget.bind("<Button-1>", lambda event, who=name: self.select_peer(who))
 
     def select_peer(self, name):
+        # A waiting file belongs to one chat, so remove it if the chat changes
+        if self.pending is not None and self.pending["peer"] != name:
+            self.clear_pending()
+            self.set_status("The waiting file was removed because you changed chat.")
+        self.stop_voice()
         self.current_peer = name
         self.unread[name] = 0
         self.update_header()
         self.show_chat()
         self.refresh_contacts()
+        self.update_pending_bar()
         self.message_entry.focus()
 
     # Chat area
@@ -541,6 +804,12 @@ class ModernChatApp:
         bubble = ctk.CTkFrame(row, fg_color=bubble_color, corner_radius=14)
         bubble.pack(anchor=where, padx=10)
 
+        # A voice message gets a Play button
+        if message["path"] is not None and message["path"].lower().endswith(".wav"):
+            play = ctk.CTkButton(bubble, text="Play", width=60, height=28)
+            play.configure(command=lambda p=message["path"], b=play: self.play_voice(p, b))
+            play.pack(padx=12, pady=(8, 0), anchor="w")
+
         # Show a small picture if this is a PNG or GIF file
         if message["path"] is not None:
             photo = self.load_thumbnail(message["path"])
@@ -575,7 +844,7 @@ class ModernChatApp:
         return photo
 
     def open_file(self, path):
-        # Click on a picture to open it 
+        # Click on a picture to open it
         if hasattr(os, "startfile"):
             os.startfile(path)
 
@@ -590,6 +859,9 @@ class ModernChatApp:
         self.status_label.configure(text=text)
 
     def on_close(self):
+        if self.recording:
+            self.stop_recording(send=False)
+        self.stop_voice()
         if self.after_id is not None:
             self.window.after_cancel(self.after_id)
         if self.sock is not None:
