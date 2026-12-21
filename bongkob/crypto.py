@@ -1,4 +1,4 @@
-"""Crypto core (step 3): password -> key (Argon2id), then AES-256-GCM.
+"""Crypto core: password -> key (Argon2id), then AES-256-GCM.
 
 Encrypted blob layout:
     version (1) | salt (16) | nonce (12) | ciphertext + GCM tag

@@ -17,7 +17,7 @@ import sys
 
 import numpy as np
 
-from bongkob import analysis, imgcrypt, secure
+from bongkob import analysis, detect, imgcrypt, secure, stego
 from bongkob.stego import BongkobError
 
 
@@ -79,6 +79,27 @@ def main():
     print("5/5 security checks ...")
     checks = analysis.security_checks(a.image)
 
+    print("6/6 detection tests ...")
+    cap_bytes = stego.capacity_bytes(a.image)
+    stego.embed(a.image, os.urandom(int(cap_bytes * 0.3)), out("sample_stego_30pct.png"))
+    stego.embed(a.image, os.urandom(cap_bytes), out("sample_stego_100pct.png"))
+    det_cases = [
+        ("Original image", a.image),
+        ("Stego: short message (secure)", out("sample_stego.png")),
+        ("Stego: 30% of capacity", out("sample_stego_30pct.png")),
+        ("Stego: 100% of capacity", out("sample_stego_100pct.png")),
+    ]
+    detections = []
+    for label, path in det_cases:
+        d, plane = detect.detect(path)
+        plane.save(out("lsb_" + os.path.basename(path)))
+        detections.append((label, d))
+    detect.curve_image([(l, d) for l, d in detections[:1] + detections[2:]],
+                       dark=False, size=(6.4, 3.4)).save(out("detection_curves.png"))
+    analysis.side_by_side(
+        [(label, out("lsb_" + os.path.basename(path))) for label, path in det_cases],
+        out("lsb_planes.png"))
+
     ops = [k for k in trows[0] if k not in ("size", "megapixels")]
     md = [
         "# Bongkob analysis report", "",
@@ -117,10 +138,22 @@ def main():
         "## 5. Security checks", "",
         table(["Test", "Result", "Detail"],
               [[c["name"], "PASS" if c["passed"] else "FAIL", c["detail"]] for c in checks]), "",
-        "## 6. Known limits", "",
+        "## 6. Detection (attack vs defense)", "",
+        table(["Image", "Verdict", "Chi-square score", "Bongkob header", "Estimated hidden bytes"],
+              [[label, detect.verdict_text(d), f"{d.score:.3f}",
+                f"found ({d.signature_bytes} B)" if d.signature else "not found",
+                d.estimated_bytes or "-"] for label, d in detections]), "",
+        "![curves](detection_curves.png)", "", "![lsb planes](lsb_planes.png)", "",
+        "The chi-square test finds images that are well filled, and the curve "
+        "drops where the hidden data ends. A short message is missed by the "
+        "chi-square test, but the plain Bongkob header can still be found "
+        "(a weakness: future work is to hide the header too).", "",
+        "## 7. Known limits", "",
         "- LSB data is destroyed by JPEG compression, resizing, or screenshots.",
-        "- Plain LSB (first pixels in order) can be found with statistical tests "
-        "(chi-square, RS analysis). Step 7 adds a detector.",
+        "- Plain LSB (first pixels in order) is found by the chi-square test when "
+        "the image is filled enough. Random pixel order would make it harder.",
+        "- Photos with already-balanced histograms and noise images can cause "
+        "false alarms in the detector.",
         "- Mode B only works while the image stays a PNG with its metadata.",
     ]
     with open(out("summary.md"), "w", encoding="utf-8") as f:

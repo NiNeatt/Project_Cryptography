@@ -3,6 +3,8 @@ numpy
 cryptography
 argon2-cffi
 customtkinter
+tkinterdnd2
 scikit-image
+scipy
 matplotlib
 pytest

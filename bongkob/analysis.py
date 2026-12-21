@@ -99,15 +99,17 @@ def psnr_verdict(value):
 
 
 # ------------------------------------------------------------------ charts
-def _style(dark):
-    return ("#e6e6e6", "#242424") if dark else ("black", "white")
+def _style(dark, bg=None):
+    fg, default = ("#e6e6e6", "#242424") if dark else ("black", "white")
+    return fg, bg or default
 
 
-def histogram_image(a, b, label_a="Original", label_b="Compared", dark=True):
+def histogram_image(a, b, label_a="Original", label_b="Compared", dark=True,
+                    bg=None):
     """Two RGB histograms side by side. Returns a PIL image."""
     from matplotlib.figure import Figure
 
-    fg, bg = _style(dark)
+    fg, bg = _style(dark, bg)
     fig = Figure(figsize=(8.4, 2.5), dpi=100, facecolor=bg)
     axes = fig.subplots(1, 2)
     for ax, arr, label in zip(axes, (a, b), (label_a, label_b)):
