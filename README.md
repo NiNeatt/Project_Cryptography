@@ -120,10 +120,12 @@ IV. Requirements
 V.  Installation Steps
     1. Install Python: Download and install Python 3.11
     2. Clone the Project: git clone --branch SecureChat --single-branch https://github.com/NiNeatt/Project_Cryptography.git
+
     3. Open the Project Folder: Go to the dorectiry that contains
         _ chat.py
         _ server.py
         _ securechat_crypto.py
+        
     4. Install Required Libraries
         Run this command in the terminal:
         python -m pip install -r requirements.txt
