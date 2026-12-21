@@ -3,8 +3,11 @@
 
 import io
 import os
+import sys
 import json
 import wave
+import tempfile
+import subprocess
 import time
 import base64
 import socket
@@ -15,7 +18,6 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 # Voice messages need sounddevice (pip install sounddevice).
-# If it is missing, the rest of the app still works.
 try:
     import sounddevice
 except Exception:
@@ -38,6 +40,8 @@ from securechat_crypto import (
 PORT = 5000
 RECEIVED_FOLDER = "received"
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
+RISKY_FILES = (".exe", ".bat", ".cmd", ".com", ".msi", ".scr", ".ps1", ".vbs", ".js", ".jar", ".lnk", ".hta", ".py")
+BONGKOB_FOLDER = "BongKob"   # my teammate's project, in a folder next to chat.py
 VOICE_RATE = 16000        # samples per second
 MAX_VOICE_SECONDS = 150   # 150 seconds is about 4.8 MB, so it fits in the 5 MB limit
 
@@ -60,7 +64,6 @@ def color_for(name):
 
 
 def wav_length_text(path):
-    # Length of a .wav file as m:ss
     try:
         with wave.open(path, "rb") as w:
             seconds = int(w.getnframes() / w.getframerate())
@@ -70,7 +73,6 @@ def wav_length_text(path):
 
 
 def file_description(filename, path):
-    # Text shown in the bubble for a file
     if filename.startswith("voice_") and filename.lower().endswith(".wav"):
         return "Voice message (" + wav_length_text(path) + ")"
     return "File: " + filename
@@ -110,7 +112,10 @@ class ModernChatApp:
         self.current_peer = None
         self.photo_refs = []    # keep pictures alive so they stay visible
 
-        # A file or voice message that is ready, but not sent yet
+        # BongKob tool (opens in its own window)
+        self.bongkob_process = None
+        self.bongkob_log = None
+
         self.pending = None
         self.pending_bar = None
 
@@ -256,7 +261,7 @@ class ModernChatApp:
         bar.grid(row=3, column=0, sticky="ew")
         ctk.CTkButton(bar, text="File", width=60, height=38, fg_color="transparent",
                       text_color=SELECTED_COLOR, hover_color="#e8f1fb",
-                      command=self.send_file).pack(side="left", padx=(10, 0), pady=12)
+                      command=self.file_choice).pack(side="left", padx=(10, 0), pady=12)
         self.voice_button = ctk.CTkButton(bar, text="Voice", width=60, height=38,
                                           fg_color="transparent", text_color=SELECTED_COLOR,
                                           hover_color="#e8f1fb", command=self.toggle_voice)
@@ -422,6 +427,97 @@ class ModernChatApp:
         })
         self.add_message(peer, "me", file_description(filename, show_path), path=show_path)
 
+    def file_choice(self):
+        # Ask: send a file normally, or use the BongKob tool first
+        dialog = ctk.CTkToplevel(self.window)
+        dialog.title("Send a file")
+        dialog.resizable(False, False)
+        dialog.transient(self.window)
+
+        width, height = 380, 300
+        x = self.window.winfo_x() + (self.window.winfo_width() - width) // 2
+        y = self.window.winfo_y() + (self.window.winfo_height() - height) // 2
+        dialog.geometry(str(width) + "x" + str(height) + "+" + str(x) + "+" + str(y))
+
+        ctk.CTkLabel(dialog, text="How do you want to send?",
+                     font=ctk.CTkFont(size=17, weight="bold")).pack(pady=(22, 14))
+
+        ctk.CTkButton(dialog, text="Send normally", width=300, height=40,
+                      command=lambda: self.after_choice(dialog, self.send_file)).pack()
+        ctk.CTkLabel(dialog, text="Choose a file. SecureChat locks it end to end.",
+                     text_color="#707579", font=ctk.CTkFont(size=12)).pack(pady=(4, 16))
+
+        ctk.CTkButton(dialog, text="Use BongKob tool", width=300, height=40,
+                      fg_color="#6a4fb3", hover_color="#563f94",
+                      command=lambda: self.after_choice(dialog, self.open_bongkob)).pack()
+        ctk.CTkLabel(dialog, text="Encrypt an image, hide a secret message,\nor check an image first.",
+                     text_color="#707579", font=ctk.CTkFont(size=12), justify="center").pack(pady=(4, 12))
+
+        ctk.CTkButton(dialog, text="Cancel", width=100, height=30, fg_color="transparent",
+                      text_color="#707579", hover_color="#eeeeee",
+                      command=dialog.destroy).pack()
+
+        # The window must be visible before it can take the focus
+        dialog.after(150, lambda: self.focus_dialog(dialog))
+
+    def focus_dialog(self, dialog):
+        try:
+            dialog.lift()
+            dialog.focus()
+            dialog.grab_set()
+        except tk.TclError:
+            pass   # the dialog was already closed
+
+    def after_choice(self, dialog, action):
+        dialog.destroy()
+        action()
+
+    def open_bongkob(self):
+        # Start the BongKob tool of my teammate as a separate program
+        here = os.path.dirname(os.path.abspath(__file__))
+        folder = os.path.join(here, BONGKOB_FOLDER)
+        app_file = os.path.join(folder, "app.py")
+
+        if not os.path.isfile(app_file):
+            messagebox.showinfo("SecureChat",
+                                "BongKob was not found.\n\n"
+                                "Put the BongKob project in a folder named " + BONGKOB_FOLDER +
+                                " next to chat.py:\n" + folder)
+            return
+
+        if self.bongkob_process is not None and self.bongkob_process.poll() is None:
+            self.set_status("BongKob is already open.")
+            return
+
+        try:
+            self.bongkob_log = tempfile.TemporaryFile()
+            self.bongkob_process = subprocess.Popen([sys.executable, app_file], cwd=folder,
+                                                    stderr=self.bongkob_log)
+        except OSError as error:
+            messagebox.showwarning("SecureChat", "Cannot start BongKob:\n" + str(error))
+            return
+
+        self.set_status("BongKob is open. When your file is ready, click File and "
+                        "choose Send normally.")
+        # If BongKob stops in the first seconds, something is wrong (for example a missing library)
+        self.window.after(2500, self.check_bongkob_started)
+
+    def check_bongkob_started(self):
+        process = self.bongkob_process
+        if process is None or process.poll() is None or process.returncode == 0:
+            return
+
+        self.bongkob_log.seek(0)
+        lines = self.bongkob_log.read().decode("utf-8", errors="replace").strip().splitlines()
+        reason = "unknown error"
+        if len(lines) > 0:
+            reason = lines[-1]
+        messagebox.showwarning("SecureChat",
+                               "BongKob could not start:\n" + reason + "\n\n"
+                               "Its libraries may be missing. Run:\n"
+                               "python -m pip install -r " + BONGKOB_FOLDER + "/requirements.txt")
+        self.set_status("BongKob could not start.")
+
     def send_file(self):
         if not self.check_peer_ready():
             return
@@ -582,7 +678,7 @@ class ModernChatApp:
         ctk.CTkLabel(self.pending_bar, text="Ready to send:  " + label, text_color="#33402b",
                      anchor="w").pack(side="left", padx=10)
 
-    # ---------------- Play voice ----------------
+    # Play voice
 
     def play_voice(self, path, button):
         if winsound is None:
@@ -817,6 +913,11 @@ class ModernChatApp:
                 picture = tk.Label(bubble, image=photo, bd=0, bg=bubble_color, cursor="hand2")
                 picture.pack(padx=8, pady=(8, 0))
                 picture.bind("<Button-1>", lambda event, p=message["path"]: self.open_file(p))
+            elif not message["path"].lower().endswith(".wav"):
+                # Any other file gets an Open button
+                open_button = ctk.CTkButton(bubble, text="Open", width=60, height=28)
+                open_button.configure(command=lambda p=message["path"]: self.open_file(p))
+                open_button.pack(padx=12, pady=(8, 0), anchor="w")
 
         ctk.CTkLabel(bubble, text=message["text"], text_color="#111111", wraplength=420,
                      justify="left", anchor="w", width=0,
@@ -844,9 +945,18 @@ class ModernChatApp:
         return photo
 
     def open_file(self, path):
-        # Click on a picture to open it
+        # Some file types can run a program, so ask first
+        if path.lower().endswith(RISKY_FILES):
+            answer = messagebox.askyesno("SecureChat",
+                                         "This kind of file can run a program on your computer.\n"
+                                         "Open it only if you trust the sender.\n\n"
+                                         "Open it anyway?", default="no")
+            if not answer:
+                return
         if hasattr(os, "startfile"):
             os.startfile(path)
+        else:
+            self.set_status("Opening files works on Windows. File saved in: " + path)
 
     def scroll_to_bottom(self):
         self.window.after(60, self.scroll_now)
